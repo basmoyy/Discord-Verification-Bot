@@ -5,12 +5,9 @@ const {
   ButtonStyle,
   EmbedBuilder,
   MessageFlags,
-  ModalBuilder,
-  TextInputBuilder,
-  TextInputStyle,
 } = require('discord.js');
 const manager = require('./verificationManager');
-const { CODE_LENGTH } = require('./captcha');
+const { CODE_LENGTH, CHARS } = require('./captcha');
 
 const COLORS = { blurple: 0x5865f2, green: 0x57f287, red: 0xed4245, yellow: 0xfee75c };
 const MIN_ACCOUNT_AGE_DAYS = Number(process.env.MIN_ACCOUNT_AGE_DAYS ?? 30);
@@ -18,10 +15,11 @@ const MIN_ACCOUNT_AGE_DAYS = Number(process.env.MIN_ACCOUNT_AGE_DAYS ?? 30);
 // customIds
 const ID = {
   start: 'verify:start',
-  enter: 'verify:enter',
   refresh: 'verify:refresh',
   pick: 'verify:pick:',
-  modal: 'verify:modal',
+  key: 'verify:key:',
+  back: 'verify:back',
+  submit: 'verify:submit',
 };
 
 // ── Views ────────────────────────────────────────────────────────────────────
@@ -50,7 +48,7 @@ function panelView(guild) {
 }
 
 /** Challenge message for a session. `notice` is an optional status line. */
-function challengeView(session, notice) {
+function challengeView(session, notice, { keepImage = false } = {}) {
   const expires = Math.floor(session.expiresAt / 1000);
   const attemptsLeft = manager.MAX_ATTEMPTS - session.attempts;
   const footer =
@@ -59,24 +57,44 @@ function challengeView(session, notice) {
   const { challenge } = session;
 
   if (challenge.kind === 'image') {
+    const shown = Array.from({ length: CODE_LENGTH }, (_, i) => session.input[i] ?? '＿').join(' ');
     const embed = new EmbedBuilder()
       .setTitle('🔐 Verification')
       .setDescription(
-        `${noticeLine}Read the ${CODE_LENGTH} characters in the image, then press **Enter code**.\n` +
-        `Letters are not case-sensitive.\n\n${footer}`,
+        `${noticeLine}Tap the ${CODE_LENGTH} characters you see in the image, then press **Submit**.\n\n` +
+        `**Your code:** \`${shown}\`\n\n${footer}`,
       )
       .setColor(notice?.startsWith('❌') ? COLORS.red : COLORS.blurple)
       .setImage('attachment://captcha.png');
 
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId(ID.enter).setLabel('Enter code').setEmoji('⌨️').setStyle(ButtonStyle.Primary),
-      new ButtonBuilder().setCustomId(ID.refresh).setLabel('New image').setEmoji('🔄').setStyle(ButtonStyle.Secondary),
+    const full = session.input.length >= CODE_LENGTH;
+    const rows = [];
+    for (let i = 0; i < CHARS.length; i += 5) {
+      rows.push(
+        new ActionRowBuilder().addComponents(
+          [...CHARS.slice(i, i + 5)].map(ch =>
+            new ButtonBuilder()
+              .setCustomId(`${ID.key}${ch}`)
+              .setLabel(ch)
+              .setStyle(ButtonStyle.Secondary)
+              .setDisabled(full),
+          ),
+        ),
+      );
+    }
+    rows.push(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(ID.back).setLabel('Delete').setEmoji('⌫').setStyle(ButtonStyle.Danger)
+          .setDisabled(session.input.length === 0),
+        new ButtonBuilder().setCustomId(ID.submit).setLabel('Submit').setEmoji('✅').setStyle(ButtonStyle.Success)
+          .setDisabled(!full),
+        new ButtonBuilder().setCustomId(ID.refresh).setLabel('New image').setEmoji('🔄').setStyle(ButtonStyle.Primary),
+      ),
     );
-    return {
-      embeds: [embed],
-      components: [row],
-      files: [new AttachmentBuilder(challenge.image, { name: 'captcha.png' })],
-    };
+
+    const view = { embeds: [embed], components: rows, files: [] };
+    if (!keepImage) view.files = [new AttachmentBuilder(challenge.image, { name: 'captcha.png' })];
+    return view;
   }
 
   const embed = new EmbedBuilder()
@@ -109,10 +127,15 @@ const expiredView = () =>
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 /** Replace the ephemeral challenge message, or send a new ephemeral reply. */
-function respond(interaction, view) {
-  const updatable =
-    interaction.isMessageComponent() || (interaction.isModalSubmit() && interaction.isFromMessage());
-  if (updatable) return interaction.update({ ...view, attachments: [] });
+function respond(interaction, view, { keepImage = false } = {}) {
+  if (interaction.isMessageComponent()) {
+    if (keepImage) {
+      // Leave the existing attachment in place so the embed image stays visible
+      const { files, ...rest } = view;
+      return interaction.update(rest);
+    }
+    return interaction.update({ ...view, attachments: [] });
+  }
   return interaction.reply({ ...view, flags: MessageFlags.Ephemeral });
 }
 
@@ -199,23 +222,22 @@ async function handleButton(interaction) {
   const session = manager.getSession(interaction.user.id);
   if (!session) return respond(interaction, expiredView());
 
-  if (customId === ID.enter) {
-    if (session.challenge.kind !== 'image') return respond(interaction, expiredView());
-    const modal = new ModalBuilder()
-      .setCustomId(ID.modal)
-      .setTitle('Enter the code')
-      .addComponents(
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder()
-            .setCustomId('code')
-            .setLabel('Characters shown in the image')
-            .setStyle(TextInputStyle.Short)
-            .setMinLength(CODE_LENGTH)
-            .setMaxLength(CODE_LENGTH)
-            .setRequired(true),
-        ),
-      );
-    return interaction.showModal(modal);
+  if (session.challenge.kind === 'image') {
+    if (customId.startsWith(ID.key)) {
+      const ch = customId.slice(ID.key.length);
+      if (CHARS.includes(ch) && session.input.length < CODE_LENGTH) session.input += ch;
+      return respond(interaction, challengeView(session, null, { keepImage: true }), { keepImage: true });
+    }
+    if (customId === ID.back) {
+      session.input = session.input.slice(0, -1);
+      return respond(interaction, challengeView(session, null, { keepImage: true }), { keepImage: true });
+    }
+    if (customId === ID.submit) {
+      if (session.input.length < CODE_LENGTH) {
+        return respond(interaction, challengeView(session, null, { keepImage: true }), { keepImage: true });
+      }
+      return manager.checkAnswer(session, session.input) ? succeed(interaction) : fail(interaction);
+    }
   }
 
   if (customId === ID.refresh) {
@@ -229,16 +251,9 @@ async function handleButton(interaction) {
     const index = Number(customId.slice(ID.pick.length));
     return manager.checkAnswer(session, index) ? succeed(interaction) : fail(interaction);
   }
+
+  // Stale button from an older challenge type
+  return respond(interaction, expiredView());
 }
 
-/** Handles the code-entry modal. */
-async function handleModal(interaction) {
-  if (interaction.customId !== ID.modal) return;
-  const session = manager.getSession(interaction.user.id);
-  if (!session || session.challenge.kind !== 'image') return respond(interaction, expiredView());
-
-  const answer = interaction.fields.getTextInputValue('code');
-  return manager.checkAnswer(session, answer) ? succeed(interaction) : fail(interaction);
-}
-
-module.exports = { panelView, startVerification, handleButton, handleModal };
+module.exports = { panelView, startVerification, handleButton };

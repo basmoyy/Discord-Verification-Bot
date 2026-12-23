@@ -1,5 +1,5 @@
 const { MessageFlags } = require('discord.js');
-const { handleButton, handleModal } = require('../utils/verifyFlow');
+const { handleButton } = require('../utils/verifyFlow');
 
 module.exports = {
   name: 'interactionCreate',
@@ -10,8 +10,6 @@ module.exports = {
         if (command) await command.execute(interaction);
       } else if (interaction.isButton() && interaction.customId.startsWith('verify:')) {
         await handleButton(interaction);
-      } else if (interaction.isModalSubmit() && interaction.customId.startsWith('verify:')) {
-        await handleModal(interaction);
       }
     } catch (error) {
       console.error(error);
