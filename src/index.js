@@ -4,12 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMembers,    // needed for guildMemberAdd
-    GatewayIntentBits.GuildMessages,   // needed to read messages in #verify
-    GatewayIntentBits.MessageContent,  // needed to read message content
-  ],
+  intents: [GatewayIntentBits.Guilds], // buttons/modals/slash commands only need Guilds
 });
 
 // ── Load slash commands ──────────────────────────────────────────────────────
@@ -34,25 +29,5 @@ for (const file of fs.readdirSync(eventsPath).filter(f => f.endsWith('.js'))) {
     client.on(event.name, (...args) => event.execute(...args));
   }
 }
-
-// ── Handle slash command interactions ────────────────────────────────────────
-client.on('interactionCreate', async interaction => {
-  if (!interaction.isChatInputCommand()) return;
-
-  const command = client.commands.get(interaction.commandName);
-  if (!command) return;
-
-  try {
-    await command.execute(interaction);
-  } catch (error) {
-    console.error(error);
-    const msg = { content: '⚠️ Something went wrong.', ephemeral: true };
-    if (interaction.replied || interaction.deferred) {
-      await interaction.followUp(msg);
-    } else {
-      await interaction.reply(msg);
-    }
-  }
-});
 
 client.login(process.env.DISCORD_TOKEN);
