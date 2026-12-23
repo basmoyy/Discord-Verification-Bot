@@ -229,14 +229,15 @@ async function handleButton(interaction) {
 async function handleTypedAnswer(message) {
   if (message.author.bot || !message.guild) return;
   if (message.channelId !== process.env.VERIFY_CHANNEL_ID) return;
-  // Never delete staff messages
-  if (message.member?.permissions.has(PermissionFlagsBits.ManageMessages)) return;
+  const session = manager.getSession(message.author.id);
+  const answering = session && session.challenge.kind === 'image' && session.interaction;
+
+  // Leave staff chatter alone, unless they're in the middle of verifying
+  if (!answering && message.member?.permissions.has(PermissionFlagsBits.ManageMessages)) return;
 
   // Keep the channel clean and the answer private
   await message.delete().catch(() => {});
-
-  const session = manager.getSession(message.author.id);
-  if (!session || session.challenge.kind !== 'image' || !session.interaction) return;
+  if (!answering) return;
 
   const ctx = contextFromMessage(message, session);
   return manager.checkAnswer(session, message.content) ? succeed(ctx) : fail(ctx);
