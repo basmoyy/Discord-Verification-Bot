@@ -1,7 +1,6 @@
 const { createCanvas } = require('@napi-rs/canvas');
 
-// 20 unambiguous characters: they double as the on-screen keypad (4 rows x 5 buttons)
-const CHARS = '23456789ACEFHKMNPRTW';
+const CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no I/O/0/1 to avoid ambiguity
 const CODE_LENGTH = 6;
 
 const rand = (min, max) => Math.random() * (max - min) + min;

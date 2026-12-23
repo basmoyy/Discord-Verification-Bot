@@ -6,8 +6,9 @@ const LOCKOUT_MS = 30 * 1000;         // cooldown after failing the image challe
 
 /**
  * In-memory sessions. Key: userId
- * Value: { mode, challenge, attempts, expiresAt, input }
- * input: characters entered so far on the keypad (image mode)
+ * Value: { mode, challenge, attempts, expiresAt, interaction }
+ * interaction: the interaction that opened the private challenge message,
+ *   used to edit it when the answer is typed as a channel message
  */
 const sessions = new Map();
 const lockouts = new Map(); // userId -> timestamp when lockout ends
@@ -25,7 +26,6 @@ async function startSession(userId, mode) {
     challenge: await buildChallenge(mode),
     attempts: 0,
     expiresAt: Date.now() + SESSION_TTL_MS,
-    input: '',
   };
   sessions.set(userId, session);
   return session;
@@ -52,7 +52,6 @@ async function refreshChallenge(userId) {
   if (!session) return undefined;
   session.challenge = await buildChallenge(session.mode);
   session.expiresAt = Date.now() + SESSION_TTL_MS;
-  session.input = '';
   return session;
 }
 
@@ -79,6 +78,7 @@ async function recordFailure(userId) {
   if (session.attempts >= MAX_ATTEMPTS) {
     if (session.mode === 'buttons') {
       const next = await startSession(userId, 'image');
+      next.interaction = session.interaction;
       return { outcome: 'escalated', session: next, attemptsLeft: MAX_ATTEMPTS };
     }
     sessions.delete(userId);
@@ -88,7 +88,6 @@ async function recordFailure(userId) {
 
   session.challenge = await buildChallenge(session.mode);
   session.expiresAt = Date.now() + SESSION_TTL_MS;
-  session.input = '';
   return { outcome: 'retry', session, attemptsLeft: MAX_ATTEMPTS - session.attempts };
 }
 

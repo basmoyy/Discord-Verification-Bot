@@ -5,9 +5,10 @@ const {
   ButtonStyle,
   EmbedBuilder,
   MessageFlags,
+  PermissionFlagsBits,
 } = require('discord.js');
 const manager = require('./verificationManager');
-const { CODE_LENGTH, CHARS } = require('./captcha');
+const { CODE_LENGTH } = require('./captcha');
 
 const COLORS = { blurple: 0x5865f2, green: 0x57f287, red: 0xed4245, yellow: 0xfee75c };
 const MIN_ACCOUNT_AGE_DAYS = Number(process.env.MIN_ACCOUNT_AGE_DAYS ?? 30);
@@ -17,9 +18,6 @@ const ID = {
   start: 'verify:start',
   refresh: 'verify:refresh',
   pick: 'verify:pick:',
-  key: 'verify:key:',
-  back: 'verify:back',
-  submit: 'verify:submit',
 };
 
 // ── Views ────────────────────────────────────────────────────────────────────
@@ -48,59 +46,39 @@ function panelView(guild) {
 }
 
 /** Challenge message for a session. `notice` is an optional status line. */
-function challengeView(session, notice, { keepImage = false } = {}) {
+function challengeView(session, notice) {
   const expires = Math.floor(session.expiresAt / 1000);
   const attemptsLeft = manager.MAX_ATTEMPTS - session.attempts;
   const footer =
     `Expires <t:${expires}:R>  •  ${attemptsLeft} attempt${attemptsLeft === 1 ? '' : 's'} left`;
   const noticeLine = notice ? `${notice}\n\n` : '';
+  const color = notice?.startsWith('❌') ? COLORS.red : COLORS.blurple;
   const { challenge } = session;
 
   if (challenge.kind === 'image') {
-    const shown = Array.from({ length: CODE_LENGTH }, (_, i) => session.input[i] ?? '＿').join(' ');
     const embed = new EmbedBuilder()
       .setTitle('🔐 Verification')
       .setDescription(
-        `${noticeLine}Tap the ${CODE_LENGTH} characters you see in the image, then press **Submit**.\n\n` +
-        `**Your code:** \`${shown}\`\n\n${footer}`,
+        `${noticeLine}Type the **${CODE_LENGTH} characters** from the image as a message in this channel.\n` +
+        `Not case-sensitive. Your message is deleted right away.\n\n${footer}`,
       )
-      .setColor(notice?.startsWith('❌') ? COLORS.red : COLORS.blurple)
+      .setColor(color)
       .setImage('attachment://captcha.png');
 
-    const full = session.input.length >= CODE_LENGTH;
-    const rows = [];
-    for (let i = 0; i < CHARS.length; i += 5) {
-      rows.push(
-        new ActionRowBuilder().addComponents(
-          [...CHARS.slice(i, i + 5)].map(ch =>
-            new ButtonBuilder()
-              .setCustomId(`${ID.key}${ch}`)
-              .setLabel(ch)
-              .setStyle(ButtonStyle.Secondary)
-              .setDisabled(full),
-          ),
-        ),
-      );
-    }
-    rows.push(
-      new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(ID.back).setLabel('Delete').setEmoji('⌫').setStyle(ButtonStyle.Danger)
-          .setDisabled(session.input.length === 0),
-        new ButtonBuilder().setCustomId(ID.submit).setLabel('Submit').setEmoji('✅').setStyle(ButtonStyle.Success)
-          .setDisabled(!full),
-        new ButtonBuilder().setCustomId(ID.refresh).setLabel('New image').setEmoji('🔄').setStyle(ButtonStyle.Primary),
-      ),
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(ID.refresh).setLabel('New image').setEmoji('🔄').setStyle(ButtonStyle.Secondary),
     );
-
-    const view = { embeds: [embed], components: rows, files: [] };
-    if (!keepImage) view.files = [new AttachmentBuilder(challenge.image, { name: 'captcha.png' })];
-    return view;
+    return {
+      embeds: [embed],
+      components: [row],
+      files: [new AttachmentBuilder(challenge.image, { name: 'captcha.png' })],
+    };
   }
 
   const embed = new EmbedBuilder()
     .setTitle('🔐 Verification')
     .setDescription(`${noticeLine}${challenge.prompt}\n\n${footer}`)
-    .setColor(notice?.startsWith('❌') ? COLORS.red : COLORS.blurple);
+    .setColor(color);
 
   const row = new ActionRowBuilder().addComponents(
     challenge.options.map((opt, i) => {
@@ -126,65 +104,75 @@ const expiredView = () =>
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/** Replace the ephemeral challenge message, or send a new ephemeral reply. */
-function respond(interaction, view, { keepImage = false } = {}) {
-  if (interaction.isMessageComponent()) {
-    if (keepImage) {
-      // Leave the existing attachment in place so the embed image stays visible
-      const { files, ...rest } = view;
-      return interaction.update(rest);
-    }
-    return interaction.update({ ...view, attachments: [] });
-  }
-  return interaction.reply({ ...view, flags: MessageFlags.Ephemeral });
+/**
+ * Builds a context object so success/failure handling works for both
+ * button clicks and typed messages.
+ *   respond(view) replaces the user's private challenge message.
+ */
+function contextFromInteraction(interaction) {
+  return {
+    user: interaction.user,
+    member: interaction.member,
+    guild: interaction.guild,
+    respond: view =>
+      interaction.isMessageComponent()
+        ? interaction.update({ ...view, attachments: [] })
+        : interaction.reply({ ...view, flags: MessageFlags.Ephemeral }),
+  };
+}
+
+function contextFromMessage(message, session) {
+  return {
+    user: message.author,
+    member: message.member,
+    guild: message.guild,
+    // The private challenge message is edited through the interaction that created it
+    respond: view =>
+      session.interaction
+        .editReply({ ...view, attachments: [] })
+        .catch(err => console.error('Could not edit challenge message:', err.message)),
+  };
 }
 
 function getVerifiedRole(guild) {
   return guild.roles.cache.get(process.env.VERIFIED_ROLE_ID);
 }
 
-async function succeed(interaction) {
-  const { member, guild } = interaction;
+async function succeed(ctx) {
+  const { member, guild } = ctx;
   const role = getVerifiedRole(guild);
-  manager.clearSession(member.id);
+  manager.clearSession(ctx.user.id);
 
   if (!role) {
-    return respond(interaction, statusView('⚠️ Setup problem', 'Verified role not found. Please contact an admin.', COLORS.red));
+    return ctx.respond(statusView('⚠️ Setup problem', 'Verified role not found. Please contact an admin.', COLORS.red));
   }
   try {
     await member.roles.add(role);
   } catch (err) {
     console.error('Failed to add verified role:', err);
-    return respond(
-      interaction,
+    return ctx.respond(
       statusView('⚠️ Setup problem', 'I couldn\'t assign the role. An admin needs to move my role above **Verified**.', COLORS.red),
     );
   }
-  return respond(
-    interaction,
+  return ctx.respond(
     statusView('✅ Verified!', `Welcome to **${guild.name}**, ${member}! You now have access to the server.`, COLORS.green),
   );
 }
 
-async function fail(interaction) {
-  const result = await manager.recordFailure(interaction.user.id);
+async function fail(ctx) {
+  const result = await manager.recordFailure(ctx.user.id);
 
   if (result.outcome === 'locked') {
     const secs = Math.ceil(result.lockMs / 1000);
-    return respond(
-      interaction,
+    return ctx.respond(
       statusView('⏳ Too many attempts', `Please wait **${secs} seconds**, then press **Verify** to try again.`, COLORS.red),
     );
   }
   if (result.outcome === 'escalated') {
-    return respond(
-      interaction,
-      challengeView(result.session, '❌ Too many wrong answers. Here\'s a different challenge.'),
-    );
+    return ctx.respond(challengeView(result.session, '❌ Too many wrong answers. Here\'s a different challenge.'));
   }
   const left = result.attemptsLeft;
-  return respond(
-    interaction,
+  return ctx.respond(
     challengeView(result.session, `❌ Incorrect. ${left} attempt${left === 1 ? '' : 's'} left, here's a new one.`),
   );
 }
@@ -210,50 +198,48 @@ async function startVerification(interaction) {
   const mode = accountAgeDays >= MIN_ACCOUNT_AGE_DAYS ? 'buttons' : 'image';
 
   const session = await manager.startSession(member.id, mode);
+  session.interaction = interaction; // lets typed answers edit this private message later
   return interaction.reply({ ...challengeView(session), flags: MessageFlags.Ephemeral });
 }
 
 /** Routes verify:* buttons. */
 async function handleButton(interaction) {
   const { customId } = interaction;
-
   if (customId === ID.start) return startVerification(interaction);
 
+  const ctx = contextFromInteraction(interaction);
   const session = manager.getSession(interaction.user.id);
-  if (!session) return respond(interaction, expiredView());
+  if (!session) return ctx.respond(expiredView());
 
-  if (session.challenge.kind === 'image') {
-    if (customId.startsWith(ID.key)) {
-      const ch = customId.slice(ID.key.length);
-      if (CHARS.includes(ch) && session.input.length < CODE_LENGTH) session.input += ch;
-      return respond(interaction, challengeView(session, null, { keepImage: true }), { keepImage: true });
-    }
-    if (customId === ID.back) {
-      session.input = session.input.slice(0, -1);
-      return respond(interaction, challengeView(session, null, { keepImage: true }), { keepImage: true });
-    }
-    if (customId === ID.submit) {
-      if (session.input.length < CODE_LENGTH) {
-        return respond(interaction, challengeView(session, null, { keepImage: true }), { keepImage: true });
-      }
-      return manager.checkAnswer(session, session.input) ? succeed(interaction) : fail(interaction);
-    }
-  }
-
-  if (customId === ID.refresh) {
+  if (customId === ID.refresh && session.challenge.kind === 'image') {
     const fresh = await manager.refreshChallenge(interaction.user.id);
-    if (!fresh) return respond(interaction, expiredView());
-    return respond(interaction, challengeView(fresh));
+    if (!fresh) return ctx.respond(expiredView());
+    return ctx.respond(challengeView(fresh));
   }
 
-  if (customId.startsWith(ID.pick)) {
-    if (session.challenge.kind !== 'buttons') return respond(interaction, expiredView());
+  if (customId.startsWith(ID.pick) && session.challenge.kind === 'buttons') {
     const index = Number(customId.slice(ID.pick.length));
-    return manager.checkAnswer(session, index) ? succeed(interaction) : fail(interaction);
+    return manager.checkAnswer(session, index) ? succeed(ctx) : fail(ctx);
   }
 
-  // Stale button from an older challenge type
-  return respond(interaction, expiredView());
+  return ctx.respond(expiredView());
 }
 
-module.exports = { panelView, startVerification, handleButton };
+/** Handles messages typed in #verify (answers to the image challenge). */
+async function handleTypedAnswer(message) {
+  if (message.author.bot || !message.guild) return;
+  if (message.channelId !== process.env.VERIFY_CHANNEL_ID) return;
+  // Never delete staff messages
+  if (message.member?.permissions.has(PermissionFlagsBits.ManageMessages)) return;
+
+  // Keep the channel clean and the answer private
+  await message.delete().catch(() => {});
+
+  const session = manager.getSession(message.author.id);
+  if (!session || session.challenge.kind !== 'image' || !session.interaction) return;
+
+  const ctx = contextFromMessage(message, session);
+  return manager.checkAnswer(session, message.content) ? succeed(ctx) : fail(ctx);
+}
+
+module.exports = { panelView, startVerification, handleButton, handleTypedAnswer };

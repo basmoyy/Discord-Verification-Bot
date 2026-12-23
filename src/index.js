@@ -4,7 +4,11 @@ const fs = require('fs');
 const path = require('path');
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds], // buttons/modals/slash commands only need Guilds
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,   // needed to see answers typed in #verify
+    GatewayIntentBits.MessageContent,  // needed to read those answers
+  ],
 });
 
 // ── Load slash commands ──────────────────────────────────────────────────────
